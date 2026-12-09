@@ -118,7 +118,8 @@ fn setup_systray(icon_path: &Path) -> Result<(utils::JoinOnDrop, Receiver<Messag
 
     let (tx, rx) = channel();
 
-    app.set_tooltip("redditbg — Wallhaven wallpaper")?;
+    // systray 0.4 casts UTF-8 bytes to UTF-16 code units; keep the tooltip ASCII.
+    app.set_tooltip("redditbg")?;
 
     {
         let tx = tx.clone();
