@@ -1,6 +1,6 @@
 [package]
 name = "redditbg"
-version = "5.2.0"
+version = "6.0.0"
 authors = ["PurpleMyst <PurpleMyst@users.noreply.github.com>"]
 edition = "2018"
 include = ["src/**/*", "readme.md"]
