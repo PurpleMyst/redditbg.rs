@@ -43,4 +43,4 @@ atom_syndication = "0.12.8"
 
 [target.'cfg(windows)'.dependencies]
 winapi = "0.3.9"
-winrt-notification = "0.5.1"
+tauri-winrt-notification = "0.8.1"

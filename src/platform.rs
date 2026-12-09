@@ -115,7 +115,7 @@ impl tracing::field::Visit for NotifierVisit {
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Notifier {
     fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-        use winrt_notification::{Duration, IconCrop, Toast};
+        use tauri_winrt_notification::{Duration, IconCrop, Toast};
 
         let mut visitor = NotifierVisit::default();
         event.record(&mut visitor);
@@ -138,13 +138,6 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Notifier {
                 self.icon.file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or(""),
             )
             .show()
-            .map_err(|err| {
-                format_err!(
-                    "Failed to show notification: {:?} (CODE {:?}, WIN32 CODE {:?})",
-                    err.message(),
-                    err.code(),
-                    err.win32_error()
-                )
-            });
+            .map_err(|err| format_err!("Failed to show notification: {err}"));
     }
 }
