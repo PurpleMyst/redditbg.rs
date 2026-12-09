@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 16 16">
+  <title>Stacked wallpapers</title>
+  <g fill="none" stroke="#fff" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M4 13h9a1 1 0 0 0 1-1V5.25" stroke-width="1.25"/>
+    <rect x="1.75" y="3" width="10" height="7.75" rx=".8" stroke-width="1.25"/>
+    <path d="m2 9.8 2.8-2.65 1.37 1.33L8.5 6.25l3.03 2.94" stroke-width="1.1"/>
+  </g>
+</svg>
