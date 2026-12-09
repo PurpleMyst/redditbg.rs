@@ -4,15 +4,18 @@
 use std::{
     convert::Infallible,
     fs,
-    sync::mpsc::{sync_channel, Receiver, RecvTimeoutError},
-    time::Duration,
+    io::{BufWriter, Write},
+    path::{Path, PathBuf},
+    sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, TrySendError},
+    time::{Duration, Instant},
 };
 
 use directories::ProjectDirs;
-use eyre::{bail, Result, WrapErr};
+use eyre::{Result, WrapErr};
+use image::ImageFormat;
 use reqwest::Client;
 use tokio::runtime::Runtime;
-use tracing::{debug, error, info, trace, Level};
+use tracing::{debug, error, info, warn, Level};
 
 static DIRS: once_cell::sync::Lazy<ProjectDirs> = once_cell::sync::Lazy::new(|| {
     ProjectDirs::from("it", "PurpleMyst", env!("CARGO_PKG_NAME")).expect("could not create ProjectDirs")
@@ -20,7 +23,7 @@ static DIRS: once_cell::sync::Lazy<ProjectDirs> = once_cell::sync::Lazy::new(|| 
 
 mod utils;
 
-mod reddit;
+mod wallhaven;
 
 mod fetcher;
 
@@ -29,73 +32,38 @@ mod picker;
 mod platform;
 
 #[tracing::instrument(skip_all)]
-fn find_new_background(runtime: &mut Runtime, client: &Client) -> Result<()> {
-    let subreddits_txt =
-        fs::read_to_string(DIRS.config_dir().join("subreddits.txt")).wrap_err("Could not read subreddits.txt")?;
-
-    let subreddits = subreddits_txt.trim().lines().collect::<Vec<&str>>();
-    info!(?subreddits, "using subreddits");
-
-    // Make a closure that tells fetches our images
-    let mut already_fetched = false;
-    let do_fetch = || -> Result<()> {
-        runtime.block_on(async {
-            // Create a stream of URLs from Reddit
-            let posts = reddit::Posts::new(client, &subreddits);
-
-            // Fetch them
-            fetcher::fetch(client, posts).await
-        })
-    };
-
-    // Try to pick an image from the ones we've already fetched, so that we don't make
-    // our user wait too long in the case that they don't have internet access at the
-    // present moment.
+fn set_next_background(runtime: &Runtime, client: &Client, path: &Path) -> Result<()> {
     let picked = match picker::pick() {
-        // If that succeeds, just return it
         Ok(img) => img,
-
-        Err(err) => {
-            if let Some(picker::NoValidImage) = err.downcast_ref() {
-                // Otherwise, if we found no valid image, try to fetch them and pick again
-                debug!("found no valid image on first try");
-                do_fetch()?;
-                already_fetched = true;
-                picker::pick()?
-            } else {
-                // If we got any other error, bail and return it to the caller
-                bail!(err);
-            }
+        Err(error) if error.is::<picker::NoValidImage>() => {
+            runtime.block_on(fetcher::refill(client, 1))?;
+            picker::pick().wrap_err("No new wallpaper available from Wallhaven")?
         }
+        Err(error) => return Err(error),
     };
 
-    // Save it to the filesystem so that we can set it
-    let path = DIRS.cache_dir().join("background.png");
-    trace!(path = %path.display(), "saving background");
-    picked.save(&path)?;
-
-    // Set it as a background
-    trace!("setting background");
-    platform::set_background(&path)?;
-
-    // If we didn't fetch while picking the image, do so after setting the background
-    if !already_fetched {
-        do_fetch()?;
+    // The clipboard reader must see either the previous complete PNG or the new one.
+    let mut file = tempfile::NamedTempFile::new_in(DIRS.cache_dir())?;
+    {
+        let mut writer = BufWriter::new(&mut file);
+        picked.write_to(&mut writer, ImageFormat::Png)?;
+        writer.flush()?;
     }
-
-    Ok(())
+    file.persist(path)?;
+    platform::set_background(path)
 }
 
-fn setup_dirs() -> Result<()> {
+fn setup_dirs() -> Result<PathBuf> {
     use std::fs::create_dir_all;
     create_dir_all(DIRS.cache_dir())?;
     create_dir_all(DIRS.data_local_dir().join("images"))?;
     create_dir_all(DIRS.data_local_dir().join("logs"))?;
-    create_dir_all(DIRS.config_dir())?;
-    Ok(())
+    let icon_path = DIRS.cache_dir().join("icon.ico");
+    fs::write(&icon_path, include_bytes!("icon.ico"))?;
+    Ok(icon_path)
 }
 
-fn setup_tracing() {
+fn setup_tracing(icon_path: &Path) {
     use tracing_subscriber::prelude::*;
 
     let file = std::sync::Mutex::new(file_rotator::RotatingFile::new(
@@ -108,7 +76,7 @@ fn setup_tracing() {
 
     let notifier = platform::Notifier {
         title: env!("CARGO_PKG_NAME").into(),
-        icon: ICON_PATH.into(),
+        icon: icon_path.into(),
     }
     .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
         metadata.is_event() && (*metadata.level() == Level::ERROR || metadata.target().ends_with("notification"))
@@ -133,8 +101,8 @@ fn setup_tracing() {
 fn setup_client() -> Result<Client> {
     Client::builder()
         .user_agent(concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(60))
-        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(8))
+        .connect_timeout(Duration::from_secs(4))
         .build()
         .wrap_err("Failed to create client")
 }
@@ -145,14 +113,12 @@ enum Message {
     Quit,
 }
 
-const ICON_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/icon.ico");
-
-fn setup_systray() -> Result<(utils::JoinOnDrop, Receiver<Message>)> {
+fn setup_systray(icon_path: &Path) -> Result<(utils::JoinOnDrop, Receiver<Message>)> {
     let mut app = systray::Application::new()?;
 
-    let (tx, rx) = sync_channel(10);
+    let (tx, rx) = channel();
 
-    app.set_tooltip("Reddit Background Setter")?;
+    app.set_tooltip("redditbg — Wallhaven wallpaper")?;
 
     {
         let tx = tx.clone();
@@ -201,7 +167,11 @@ fn setup_systray() -> Result<(utils::JoinOnDrop, Receiver<Message>)> {
     })?;
 
     // This should really support Path.. grumble grumble..
-    app.set_icon_from_file(ICON_PATH)?;
+    app.set_icon_from_file(
+        icon_path
+            .to_str()
+            .ok_or_else(|| eyre::eyre!("Icon path is not valid UTF-8"))?,
+    )?;
 
     let handle = std::thread::Builder::new()
         .name("systray".to_owned())
@@ -211,54 +181,59 @@ fn setup_systray() -> Result<(utils::JoinOnDrop, Receiver<Message>)> {
 }
 
 fn main() -> Result<()> {
-    setup_dirs()?;
-    setup_tracing();
-    let (_guard, messages) = setup_systray()?;
+    let icon_path = setup_dirs()?;
+    setup_tracing(&icon_path);
     let client = setup_client()?;
+    let runtime = Runtime::new()?;
+    let path = DIRS.cache_dir().join("background.png");
+    let worker_path = path.clone();
 
-    let mut runtime = Runtime::new()?;
-
-    'mainloop: loop {
-        match find_new_background(&mut runtime, &client) {
-            Ok(()) => info!("set background successfully"),
-            Err(error) => {
-                error!(?error, "error while finding new background");
+    // Only the worker changes wallpaper. Keep at most one pending rotation while it is busy.
+    let (rotate, rotations) = sync_channel(1);
+    std::thread::Builder::new().name("wallpaper".into()).spawn(move || {
+        while rotations.recv().is_ok() {
+            match set_next_background(&runtime, &client, &worker_path) {
+                Ok(()) => info!("set background successfully"),
+                Err(error) => {
+                    error!(?error, "error while finding new background");
+                    continue;
+                }
+            }
+            if let Err(error) = runtime.block_on(fetcher::refill(&client, fetcher::CACHE_TARGET)) {
+                warn!(?error, "could not refill wallpaper cache");
             }
         }
+    })?;
 
-        loop {
-            match messages.recv_timeout(Duration::from_secs(60 * 60)) {
-                Ok(Message::Quit) => {
-                    info!("got quit message");
-                    break 'mainloop;
-                }
-
-                Ok(Message::ChangeNow) => {
-                    info!("got change now message");
-                    continue 'mainloop;
-                }
-
-                Ok(Message::CopyImage) => {
-                    match image::ImageReader::open(&DIRS.cache_dir().join("background.png"))
-                        .map_err(eyre::Error::from)
-                        .and_then(|reader| platform::copy_image(&reader.with_guessed_format()?.decode()?))
-                    {
-                        Ok(()) => info!(target: "notification", "copied image"),
-
-                        Err(error) => {
-                            error!(?error, "copy image error");
-                        }
+    let (_guard, messages) = setup_systray(&icon_path)?;
+    let interval = Duration::from_secs(60 * 60);
+    let mut next_rotation = Instant::now() + interval;
+    rotate.send(())?;
+    loop {
+        match messages.recv_timeout(next_rotation.saturating_duration_since(Instant::now())) {
+            Ok(Message::ChangeNow) | Err(RecvTimeoutError::Timeout) => {
+                match rotate.try_send(()) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(())) => debug!("wallpaper change already queued"),
+                    Err(TrySendError::Disconnected(())) => {
+                        error!("wallpaper worker stopped");
                     }
                 }
-
-                Err(RecvTimeoutError::Disconnected) => {
-                    error!("sys tray hung up");
-                    break 'mainloop;
+                next_rotation = Instant::now() + interval;
+            }
+            Ok(Message::CopyImage) => {
+                match image::open(&path)
+                    .map_err(eyre::Error::from)
+                    .and_then(|img| platform::copy_image(&img))
+                {
+                    Ok(()) => info!(target: "notification", "copied image"),
+                    Err(error) => error!(?error, "copy image error"),
                 }
-
-                Err(RecvTimeoutError::Timeout) => {
-                    continue 'mainloop;
-                }
+            }
+            Ok(Message::Quit) => break,
+            Err(RecvTimeoutError::Disconnected) => {
+                error!("sys tray hung up");
+                break;
             }
         }
     }

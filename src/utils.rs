@@ -3,28 +3,13 @@ use std::{
     time::Duration,
 };
 
-use exponential_backoff::Backoff;
 use eyre::Result;
-use futures::Future;
-use futures_retry::{ErrorHandler, FutureRetry, RetryPolicy};
+use reqwest::{header::RETRY_AFTER, RequestBuilder, Response, StatusCode};
 use rusqlite::{params, OptionalExtension};
 use tokio::sync::OnceCell;
 use tracing::{debug, error, trace};
 
 use crate::DIRS;
-
-pub struct BackoffPolicy(pub exponential_backoff::IntoIter);
-
-impl<E> ErrorHandler<E> for BackoffPolicy {
-    type OutError = E;
-
-    fn handle(&mut self, _attempt: usize, err: E) -> RetryPolicy<Self::OutError> {
-        match self.0.next().flatten() {
-            Some(duration) => RetryPolicy::WaitRetry(duration),
-            None => RetryPolicy::ForwardError(err),
-        }
-    }
-}
 
 #[allow(clippy::needless_pass_by_value)]
 pub fn report_ie(ie: deadpool_sqlite::InteractError) -> eyre::Report {
@@ -89,19 +74,38 @@ impl PersistentSet {
     }
 }
 
-pub(crate) async fn with_backoff<T, E, F, Factory>(factory: Factory) -> Result<T, E>
-where
-    F: Future<Output = Result<T, E>>,
-    Factory: std::marker::Unpin + FnMut() -> F,
-{
-    let mut backoff = Backoff::new(10, Duration::from_secs(1), Duration::from_secs(15));
-    backoff.set_jitter(0.3);
-    backoff.set_factor(2);
-
-    let retry = FutureRetry::new(factory, BackoffPolicy(backoff.iter()));
-    match retry.await {
-        Ok((value, _)) => Ok(value),
-        Err((error, _)) => Err(error),
+/// At most one retry for a transient failure. Never retry sooner than Retry-After.
+pub(crate) async fn get(request: RequestBuilder) -> reqwest::Result<Response> {
+    let response = request.try_clone().expect("GET has no streaming body").send().await;
+    let delay = match &response {
+        Ok(response) => {
+            let status = response.status();
+            if status.is_server_error()
+                || status == StatusCode::REQUEST_TIMEOUT
+                || status == StatusCode::TOO_MANY_REQUESTS
+            {
+                match response.headers().get(RETRY_AFTER) {
+                    // A long or unrecognized delay is better left to the next rotation.
+                    Some(value) => value
+                        .to_str()
+                        .ok()
+                        .and_then(|value| value.parse().ok())
+                        .filter(|&s| s <= 2),
+                    None => Some(1),
+                }
+            } else {
+                None
+            }
+        }
+        Err(error) if error.is_timeout() || error.is_connect() => Some(1),
+        Err(_) => None,
+    };
+    if let Some(seconds) = delay {
+        drop(response);
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+        request.send().await?.error_for_status()
+    } else {
+        response?.error_for_status()
     }
 }
 
@@ -134,6 +138,61 @@ impl Drop for JoinOnDrop {
                 };
 
                 error!(%error, "child thread panic");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    #[tokio::test]
+    async fn get_retries_only_transient_responses_within_wait_budget() {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        for (status, retry_after, retry) in [
+            ("404 Not Found", "0", false),
+            ("429 Too Many Requests", "0", true),
+            ("429 Too Many Requests", "60", false),
+            ("503 Service Unavailable", "0", true),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = async move {
+                for status in std::iter::once(status).chain(retry.then_some("200 OK")) {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(socket.read_u8().await.unwrap());
+                    }
+                    socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\nRetry-After: {retry_after}\r\n\r\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                }
+            };
+            let (response, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(get(client.get(url)), server)
+            })
+            .await
+            .unwrap_or_else(|_| panic!("unexpected number of requests for {} / {}", status, retry_after));
+            if retry {
+                assert_eq!(response.unwrap().status(), StatusCode::OK);
+            } else {
+                assert_eq!(response.unwrap_err().status().unwrap().as_str(), &status[..3]);
             }
         }
     }
